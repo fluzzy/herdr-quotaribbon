@@ -1,0 +1,127 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+concurrency: quotaribbon-release-${{ github.ref }}
+
+jobs:
+  build:
+    if: github.repository == 'fluzzy/herdr-quotaribbon'
+    runs-on: macos-15
+    outputs:
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
+    env:
+      MACOSX_DEPLOYMENT_TARGET: '11.0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check tag against both manifests
+        run: |
+          tag_version=${GITHUB_REF_NAME#v}
+          cargo_version=$(awk -F '"' '
+            /^[[:space:]]*\[package\][[:space:]]*(#.*)?$/ { package = 1; next }
+            package && /^[[:space:]]*\[/ { exit }
+            package && /^[[:space:]]*version[[:space:]]*=/ { print $2; exit }
+          ' Cargo.toml)
+          plugin_version=$(awk -F '"' '
+            /^[[:space:]]*\[/ { exit }
+            /^[[:space:]]*version[[:space:]]*=/ { print $2; exit }
+          ' herdr-plugin.toml)
+          if [[ -z "$tag_version" || "$cargo_version" != "$tag_version" || "$plugin_version" != "$tag_version" ]]; then
+            printf 'Tag version %s must match Cargo.toml [package] (%s) and herdr-plugin.toml (%s)\n' \
+              "${tag_version:-<empty>}" "${cargo_version:-<missing>}" "${plugin_version:-<missing>}" >&2
+            exit 1
+          fi
+      - name: Test and build for Apple silicon and Intel
+        run: |
+          export RUSTFLAGS="--remap-path-scope=object \
+            --remap-path-prefix=$HOME=build-home \
+            --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=cargo-home \
+            --remap-path-prefix=$PWD=workspace"
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+          cargo test --locked --release --target aarch64-apple-darwin
+          cargo build --locked --release --target aarch64-apple-darwin
+          cargo build --locked --release --target x86_64-apple-darwin
+      - name: Sign and hash the universal binary
+        run: |
+          mkdir -p target/dist
+          cd target/dist
+          asset=quotaribbon-macos-universal
+          lipo -create -output "$asset" \
+            ../aarch64-apple-darwin/release/quotaribbon \
+            ../x86_64-apple-darwin/release/quotaribbon
+          archs=$(lipo -archs "$asset")
+          if [[ "$archs" != 'arm64 x86_64' && "$archs" != 'x86_64 arm64' ]]; then
+            echo "Unexpected architectures: $archs" >&2
+            exit 1
+          fi
+          codesign --force --sign - "$asset"
+          codesign --verify --strict --all-architectures "$asset"
+          test "$(./"$asset" --version)" = "quotaribbon ${GITHUB_REF_NAME#v}"
+          shasum -a 256 "$asset" > SHA256SUMS
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: upload
+        with:
+          name: quotaribbon-macos-universal-${{ github.run_attempt }}
+          path: |
+            target/dist/quotaribbon-macos-universal
+            target/dist/SHA256SUMS
+          if-no-files-found: error
+
+  release:
+    needs: build
+    runs-on: macos-15
+    environment: release
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.build.outputs.artifact-id }}
+          path: dist
+      - name: Verify the artifact checksum
+        working-directory: dist
+        run: shasum -a 256 -c SHA256SUMS
+      - name: Publish the tagged release
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          tag=$GITHUB_REF_NAME
+          VERSION=${tag#v}
+          args=(--repo "$GITHUB_REPOSITORY" --verify-tag --title "$tag" --generate-notes)
+          if [[ "$VERSION" == 0.2.* ]]; then
+            notes=$(cat <<'NOTES'
+          ## Updating 0.2.x
+
+          Run `herdr plugin update --yes fluzzy/herdr-quotaribbon`. The tab bar picks up
+          the update within a few seconds while Herdr is running.
+
+          ## Upgrading from 0.1
+
+          For a GitHub install, use the update command above. For a linked checkout,
+          run `herdr plugin unlink fluzzy.herdr-quotaribbon`, then
+          `herdr plugin install --yes fluzzy/herdr-quotaribbon`.
+
+          To activate the new launcher without a restart, run
+          **QuotaRibbon: Set up tab bar** and approve the installation. You can also
+          restart the Herdr server, which ends running pane processes.
+
+          Replace the removed `claude-on` and `claude-off` action IDs with `toggle-claude`,
+          `codex-on` and `codex-off` with `toggle-codex`, and both `interval` and
+          `diagnostics` with `settings`.
+
+          NOTES
+            )
+            args+=(--notes "$notes")
+          fi
+          if [[ "${VERSION%%+*}" == *-* ]]; then
+            args+=(--prerelease)
+          fi
+          gh release create "$tag" quotaribbon-macos-universal SHA256SUMS "${args[@]}"

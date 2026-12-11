@@ -52,6 +52,7 @@ pub fn find(name: &str, configured: Option<&Path>) -> Option<PathBuf> {
         return executable(path).then(|| path.to_owned());
     }
     env::split_paths(&env::var_os("PATH")?)
+        .filter(|dir| dir.is_absolute())
         .map(|dir| dir.join(name))
         .find(|p| executable(p))
 }

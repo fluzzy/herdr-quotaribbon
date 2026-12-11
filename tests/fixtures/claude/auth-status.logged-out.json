@@ -1,8 +1,0 @@
-{
- "loggedIn": false,
- "authMethod": "none",
- "apiProvider": "firstParty",
- "analyticsDisabled": false,
- "projectsDirectory": "/tmp/qr-fixture/claudecfg/projects",
- "configDirectory": "/tmp/qr-fixture/claudecfg"
-}

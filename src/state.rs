@@ -37,6 +37,14 @@ pub enum Reason {
 }
 
 impl Reason {
+    /// The query failed without showing that the last usage is invalid.
+    pub fn transient(self) -> bool {
+        matches!(
+            self,
+            Self::NoUsage | Self::ResponseError | Self::Timeout | Self::OutputLimit
+        )
+    }
+
     pub fn text(self) -> &'static str {
         match self {
             Self::NoIntegration => "integration not installed",
@@ -67,6 +75,22 @@ impl From<io::Error> for Reason {
     }
 }
 
+/// A failed query, with the account when the CLI confirmed it before failing.
+#[derive(Debug)]
+pub struct Failure {
+    pub reason: Reason,
+    pub account: Option<String>,
+}
+
+impl From<Reason> for Failure {
+    fn from(reason: Reason) -> Self {
+        Self {
+            reason,
+            account: None,
+        }
+    }
+}
+
 #[derive(Debug, PartialEq, Deserialize, Serialize)]
 pub struct Window {
     pub seconds: u32,
@@ -74,7 +98,7 @@ pub struct Window {
     pub reset: Option<f64>,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub struct Usage {
     pub account: Option<String>,
     pub measured: f64,
@@ -227,7 +251,7 @@ impl Dirs {
             let result = if installed[p as usize] {
                 collect(p, service, &work, deadline)
             } else {
-                Err(Reason::NoIntegration)
+                Err(Reason::NoIntegration.into())
             };
             let Some(_held) = self.refresh_settings_lock(SETTINGS_WAIT)? else {
                 return Ok("settings busy");
@@ -282,14 +306,17 @@ impl Record {
         }
     }
 
-    fn apply(&mut self, result: Result<Usage, Reason>, hide: u32) {
+    fn apply(&mut self, result: Result<Usage, Failure>, hide: u32) {
         match result.and_then(|usage| {
             if (0.0..f64::from(hide)).contains(&(self.finished - usage.measured))
                 && !usage.windows.is_empty()
             {
                 Ok(usage)
             } else {
-                Err(Reason::NoUsage)
+                Err(Failure {
+                    reason: Reason::NoUsage,
+                    account: usage.account,
+                })
             }
         }) {
             Ok(usage) => {
@@ -302,8 +329,12 @@ impl Record {
                 self.reason = None;
                 self.failures = 0;
             }
-            Err(reason) => {
-                self.usage = None;
+            Err(Failure { reason, account }) => {
+                // Never show one account's usage after another signs in.
+                if !reason.transient() || account.is_none() {
+                    self.usage = None;
+                }
+                self.usage.take_if(|old| old.account != account);
                 self.reason = Some(reason);
                 self.failures = self.failures.saturating_add(1);
             }
@@ -311,7 +342,12 @@ impl Record {
     }
 }
 
-fn collect(p: Provider, service: &Service, cwd: &Path, deadline: Instant) -> Result<Usage, Reason> {
+fn collect(
+    p: Provider,
+    service: &Service,
+    cwd: &Path,
+    deadline: Instant,
+) -> Result<Usage, Failure> {
     let exe = run::find(p.id(), service.binary.as_deref()).ok_or(Reason::CliMissing)?;
     let profile = profile(p, service);
     let mut vars = Vec::new();
@@ -335,7 +371,7 @@ fn collect(p: Provider, service: &Service, cwd: &Path, deadline: Instant) -> Res
     match p {
         Provider::Claude => claude::collect(&cli, &profile),
         Provider::Codex => codex::collect(&cli, &profile),
-        Provider::Agy => agy::collect(&cli),
+        Provider::Agy => Ok(agy::collect(&cli)?),
     }
 }
 
@@ -528,15 +564,59 @@ mod tests {
         record.usage.as_mut().unwrap().measured = 142.0;
         assert!(!record.due(900, 175.0, false));
         record.finished = 101.0;
-        record.apply(Err(Reason::ResponseError), 900);
-        record.apply(Err(Reason::ResponseError), 900);
-        assert!(record.usage.is_none());
+        record.apply(Err(Reason::ResponseError.into()), 900);
+        record.apply(Err(Reason::ResponseError.into()), 900);
         assert!(!record.due(120, 340.0, false));
         assert!(record.due(120, 341.0, false));
         record.started = 341.0;
         assert!(!record.due(120, 346.0, false));
         assert!(!record.due(120, 580.0, false));
         assert!(record.due(120, 581.0, false));
+    }
+
+    #[test]
+    fn transient_failures_keep_only_the_same_accounts_usage() {
+        let record = |account: Option<&str>| Record {
+            usage: Some(Usage {
+                account: account.map(str::to_owned),
+                measured: 100.0,
+                windows: Vec::new(),
+            }),
+            ..Record::default()
+        };
+        for reason in [
+            Reason::NoUsage,
+            Reason::ResponseError,
+            Reason::Timeout,
+            Reason::OutputLimit,
+        ] {
+            for (old, confirmed, kept) in [
+                (Some("a"), Some("a"), true),
+                (Some("a"), Some("b"), false),
+                (Some("a"), None, false),
+                (None, None, false),
+            ] {
+                let mut r = record(old);
+                let account = confirmed.map(str::to_owned);
+                r.apply(Err(Failure { reason, account }), 900);
+                assert_eq!(r.usage.is_some(), kept, "{reason:?} {old:?} {confirmed:?}");
+                assert_eq!((r.reason, r.failures), (Some(reason), 1));
+            }
+        }
+        for reason in [Reason::LoggedOut, Reason::AccountChanged, Reason::ModelTurn] {
+            let mut r = record(Some("a"));
+            let account = Some("a".to_owned());
+            r.apply(Err(Failure { reason, account }), 900);
+            assert!(r.usage.is_none(), "{reason:?}");
+        }
+        for (account, kept) in [("a", true), ("b", false)] {
+            let mut r = record(Some("a"));
+            r.finished = 101.0;
+            let empty = record(Some(account)).usage.unwrap();
+            r.apply(Ok(empty), 900);
+            assert_eq!(r.reason, Some(Reason::NoUsage));
+            assert_eq!(r.usage.is_some(), kept);
+        }
     }
 
     #[test]

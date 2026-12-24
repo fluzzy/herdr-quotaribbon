@@ -19,7 +19,7 @@ fn render(s: &Settings, records: &[Option<Record>; 3], now: f64) -> String {
             .into_iter()
             .filter_map(|p| {
                 let record = records[p as usize].as_ref()?;
-                if !s.service(p).enabled || record.reason.is_some() {
+                if !s.service(p).enabled || record.reason.is_some_and(|r| !r.transient()) {
                     return None;
                 }
                 let name = if compact {
@@ -225,6 +225,15 @@ mod tests {
         assert_eq!(render(&Settings::default(), &records, NOW), "Claude …");
         records[0].as_mut().unwrap().finished = NOW;
         assert_eq!(render(&Settings::default(), &records, NOW), "Claude --");
+        let r = records[0].as_mut().unwrap();
+        r.reason = Some(Reason::Timeout);
+        assert_eq!(render(&Settings::default(), &records, NOW), "Claude --");
+        let r = records[0].as_mut().unwrap();
+        r.usage.as_mut().unwrap().measured = NOW - 400.0;
+        assert_eq!(
+            render(&Settings::default(), &records, NOW),
+            "Claude 5h 10% [stale 6m]"
+        );
         records[0].as_mut().unwrap().reason = Some(Reason::LoggedOut);
         assert_eq!(render(&Settings::default(), &records, NOW), "");
     }

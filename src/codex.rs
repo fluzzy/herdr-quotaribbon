@@ -3,9 +3,9 @@ use std::path::Path;
 use serde_json::{Value, json};
 
 use crate::run::{Cli, Session};
-use crate::state::{self, Reason, Usage, Window, identity, nonempty, number, percent};
+use crate::state::{self, Failure, Reason, Usage, Window, identity, nonempty, number, percent};
 
-pub fn collect(cli: &Cli<'_>, profile: &Path) -> Result<Usage, Reason> {
+pub fn collect(cli: &Cli<'_>, profile: &Path) -> Result<Usage, Failure> {
     let mut session = cli.start(&["app-server"], Some(check))?;
     let init = request(
         &mut session,
@@ -17,24 +17,23 @@ pub fn collect(cli: &Cli<'_>, profile: &Path) -> Result<Usage, Reason> {
         }),
     )?;
     if !init.is_object() {
-        return Err(Reason::ResponseError);
+        return Err(Reason::ResponseError.into());
     }
     if let Some(home) = init["codexHome"].as_str()
         && Path::new(home).is_absolute()
         && !state::same_path(Path::new(home), profile)
     {
-        return Err(Reason::ProfileMismatch);
+        return Err(Reason::ProfileMismatch.into());
     }
     session.send(json!({"method":"initialized"}))?;
-    let account = |session: &mut Session, id| {
-        account(&request(
-            session,
-            id,
-            "account/read",
-            json!({"refreshToken":false}),
-        )?)
-    };
-    let before = account(&mut session, 2)?;
+    let before = read_account(&mut session, 2)?;
+    query(session, &before).map_err(|reason| Failure {
+        reason,
+        account: Some(before.0),
+    })
+}
+
+fn query(mut session: Session, before: &(String, Option<String>)) -> Result<Usage, Reason> {
     let response = request(
         &mut session,
         3,
@@ -42,20 +41,29 @@ pub fn collect(cli: &Cli<'_>, profile: &Path) -> Result<Usage, Reason> {
         json!({"excludeResetCreditDetails":true}),
     )?;
     let measured = state::now();
-    let after = account(&mut session, 4)?;
+    let after = read_account(&mut session, 4)?;
     session.finish()?;
     let response_account = &response["accountId"];
-    if before != after
+    if *before != after
         || (!response_account.is_null()
             && nonempty(response_account).is_none_or(|id| Some(id) != before.1.as_deref()))
     {
         return Err(Reason::AccountChanged);
     }
     Ok(Usage {
-        account: Some(before.0),
+        account: Some(before.0.clone()),
         measured,
         windows: windows(&response)?,
     })
+}
+
+fn read_account(session: &mut Session, id: i64) -> Result<(String, Option<String>), Reason> {
+    account(&request(
+        session,
+        id,
+        "account/read",
+        json!({"refreshToken":false}),
+    )?)
 }
 
 fn account(result: &Value) -> Result<(String, Option<String>), Reason> {
@@ -202,6 +210,36 @@ mod tests {
             snapshot(None, Some("one"), None),
             snapshot(None, Some("two"), None)
         );
+    }
+
+    #[test]
+    fn failed_query_reports_the_confirmed_account() {
+        let dir = crate::TestDir::new();
+        let exe = dir.0.join("codex");
+        state::write(
+            &exe,
+            br#"#!/bin/sh
+while read -r line; do
+  case $line in
+    *'"id":1,'*) echo '{"id":1,"result":{}}' ;;
+    *'"id":2,'*) echo '{"id":2,"result":{"account":{"type":"chatgpt"},"userId":"user"}}' ;;
+    *'"id":3,'*) exit 1 ;;
+  esac
+done
+"#,
+            0o700,
+        )
+        .unwrap();
+        let cli = Cli {
+            exe: &exe,
+            cwd: &dir.0,
+            deadline: std::time::Instant::now() + std::time::Duration::from_secs(5),
+            vars: &[],
+            remove: &[],
+        };
+        let failure = collect(&cli, &dir.0).err().unwrap();
+        assert!(failure.reason.transient(), "{failure:?}");
+        assert_eq!(failure.account, Some(identity(&["userId", "user", ""])));
     }
 
     #[test]

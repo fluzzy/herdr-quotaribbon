@@ -6,7 +6,7 @@ use std::path::Path;
 use serde_json::{Value, json};
 
 use crate::run::{Cli, Session};
-use crate::state::{self, Reason, Usage, Window, identity, nonempty, number, percent};
+use crate::state::{self, Failure, Reason, Usage, Window, identity, nonempty, number, percent};
 
 const FLAGS: &[&str] = &[
     "-p",
@@ -19,7 +19,7 @@ const FLAGS: &[&str] = &[
     "--no-session-persistence",
 ];
 
-pub fn collect(cli: &Cli<'_>, profile: &Path) -> Result<Usage, Reason> {
+pub fn collect(cli: &Cli<'_>, profile: &Path) -> Result<Usage, Failure> {
     let user = std::env::var_os("USER")
         .filter(|u| Path::new(u).file_name() == Some(u.as_os_str()))
         .ok_or(Reason::ManagedPolicy)?;
@@ -28,9 +28,20 @@ pub fn collect(cli: &Cli<'_>, profile: &Path) -> Result<Usage, Reason> {
         Path::new("/Library/Managed Preferences"),
         &user,
     ) {
-        return Err(Reason::ManagedPolicy);
+        return Err(Reason::ManagedPolicy.into());
     }
     let before = read_auth(cli, profile)?;
+    query(cli, profile, &before).map_err(|reason| Failure {
+        reason,
+        account: Some(before.0),
+    })
+}
+
+fn query(
+    cli: &Cli<'_>,
+    profile: &Path,
+    before: &(String, Option<String>),
+) -> Result<Usage, Reason> {
     let mut session = cli.start(FLAGS, Some(check))?;
     let init = request(
         &mut session,
@@ -60,12 +71,12 @@ pub fn collect(cli: &Cli<'_>, profile: &Path) -> Result<Usage, Reason> {
     if read_auth(cli, profile)?.0 != before.0 {
         return Err(Reason::AccountChanged);
     }
-    let (measured, windows) = usage(&body)?;
+    let (measured, windows) = usage(&body, received)?;
     if measured > received {
         return Err(Reason::NoUsage);
     }
     Ok(Usage {
-        account: Some(before.0),
+        account: Some(before.0.clone()),
         measured,
         windows,
     })
@@ -132,7 +143,7 @@ fn request(session: &mut Session, id: &str, body: Value) -> Result<Option<Value>
     }
 }
 
-fn usage(body: &Value) -> Result<(f64, Vec<Window>), Reason> {
+fn usage(body: &Value, received: f64) -> Result<(f64, Vec<Window>), Reason> {
     match body["rate_limits_available"].as_bool() {
         Some(true) => {}
         Some(false) => return Err(Reason::NoUsage),
@@ -170,10 +181,13 @@ fn usage(body: &Value) -> Result<(f64, Vec<Window>), Reason> {
             reset: number(&w["utilization"]).and(reset),
         });
     }
-    let measured = rates["seven_day_breakdown"]["as_of"]
-        .as_str()
-        .and_then(timestamp)
-        .ok_or(Reason::NoUsage)?;
+    // Claude can omit the breakdown while still reporting current limits.
+    let as_of = &rates["seven_day_breakdown"]["as_of"];
+    let measured = if as_of.is_null() {
+        received
+    } else {
+        as_of.as_str().and_then(timestamp).ok_or(Reason::NoUsage)?
+    };
     Ok((measured, windows))
 }
 
@@ -316,14 +330,58 @@ mod tests {
         assert_eq!(parse_auth(&auth, profile), Err(Reason::ApiAuth));
         assert_eq!(check(&json!({"type":"assistant"})), Err(Reason::ModelTurn));
 
-        let (at, windows) = usage(&json!({"rate_limits_available":true,"rate_limits":{
-            "five_hour":{"utilization":32.9,"resets_at":"2026-01-07T10:00:00Z"},
-            "seven_day_breakdown":{"as_of":"2026-01-07T09:00:00.25+01:00"}
-        }}))
+        let (at, windows) = usage(
+            &json!({"rate_limits_available":true,"rate_limits":{
+                "five_hour":{"utilization":32.9,"resets_at":"2026-01-07T10:00:00Z"},
+                "seven_day_breakdown":{"as_of":"2026-01-07T09:00:00.25+01:00"}
+            }}),
+            0.0,
+        )
         .unwrap();
         assert_eq!(Some(at), timestamp("2026-01-07T08:00:00.25Z"));
         assert_eq!(windows[0].used, Some(32.9));
         assert_eq!(windows[0].reset, Some(at + 7199.75));
         assert_eq!(timestamp("2026-02-29T00:00:00Z"), None);
+    }
+
+    #[test]
+    fn failed_query_reports_the_confirmed_account() {
+        let dir = crate::TestDir::new();
+        let exe = dir.0.join("claude");
+        let auth = json!({"loggedIn":true,"authMethod":"claude.ai","orgId":"org",
+            "email":"account","configDirectory":dir.0});
+        let script = format!("#!/bin/sh\n[ \"$1\" = auth ] || exit 1\necho '{auth}'\n");
+        state::write(&exe, script.as_bytes(), 0o700).unwrap();
+        let cli = Cli {
+            exe: &exe,
+            cwd: &dir.0,
+            deadline: std::time::Instant::now() + std::time::Duration::from_secs(5),
+            vars: &[],
+            remove: &[],
+        };
+        let failure = collect(&cli, &dir.0).err().unwrap();
+        assert!(failure.reason.transient(), "{failure:?}");
+        assert_eq!(failure.account, Some(identity(&["org", "account"])));
+    }
+
+    #[test]
+    fn uses_receive_time_when_breakdown_is_missing_after_a_reset() {
+        let mut body = json!({"rate_limits_available":true,"subscription_type":"max","rate_limits":{
+            "five_hour":null,
+            "seven_day":{"utilization":52,"resets_at":"2026-12-30T02:00:00+00:00"},
+            "seven_day_breakdown":null
+        }});
+        let (at, windows) = usage(&body, 1234.5).unwrap();
+        assert_eq!(at, 1234.5);
+        assert_eq!(
+            windows,
+            [Window {
+                seconds: 604800,
+                used: Some(52.0),
+                reset: timestamp("2026-12-30T02:00:00Z"),
+            }]
+        );
+        body["rate_limits"]["seven_day_breakdown"] = json!({"as_of":"garbled"});
+        assert_eq!(usage(&body, 1234.5), Err(Reason::NoUsage));
     }
 }
